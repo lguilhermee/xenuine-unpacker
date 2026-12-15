@@ -1,0 +1,24 @@
+# Build outputs
+/build/
+/out/
+*.exe
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exp
+*.map
+*.log
+
+# Unpacked dumps and temporary artifacts
+*_unpacked*
+*_dump*
+*.dmp
+*.bin
+
+# IDE / Editor
+.vs/
+.vscode/
+.idea/
+CMakeUserPresets.json
+compile_commands.json
