@@ -15,36 +15,8 @@ inline constexpr std::size_t kSledSlotCount = 32u;
 inline constexpr std::size_t kSledSlotStride = 3u;
 inline constexpr std::size_t kSledDirectBackSlots = 17u;
 
-// Canonical SEC_NO_CHANGE selector sequence inside Xenuine's remap helper:
-//   +0x00: 45 84 C9              test r9b, r9b
-//   +0x03: 74 11                 je   +0x11              -> 90 90 (NOP escape)
-//   +0x05: 41 BF 00 00 40 04     mov  r15d, 0x04400000   -> 0x04000000
-//   +0x0B: B8 00 00 40 08        mov  eax,  0x08400000   -> 0x08000000
-//   +0x10: 84 C9                 test cl, cl
-inline constexpr std::uint8_t kSecNoChangeStock[18] = {
-    0x45, 0x84, 0xC9,
-    0x74, 0x11,
-    0x41, 0xBF, 0x00, 0x00, 0x40, 0x04,
-    0xB8, 0x00, 0x00, 0x40, 0x08,
-    0x84, 0xC9,
-};
-
-inline constexpr std::uint8_t kSecNoChangePatched[18] = {
-    0x45, 0x84, 0xC9,
-    0x90, 0x90,
-    0x41, 0xBF, 0x00, 0x00, 0x00, 0x04,
-    0xB8, 0x00, 0x00, 0x00, 0x08,
-    0x84, 0xC9,
-};
-
-// Sled tail trampoline (17 bytes immediately preceding the `E9 rel32` dispatcher entry).
-inline constexpr std::uint8_t kSledTailStock[17] = {
-    0x48, 0x8D, 0x64, 0x24, 0xF8,  // lea rsp, [rsp-8]
-    0x48, 0x89, 0x04, 0xE4,        // mov [rsp], rax
-    0x48, 0x8B, 0x41, 0x08,        // mov rax, [rcx+8]
-    0x48, 0x8B, 0x09,              // mov rcx, [rcx]
-    0xC3,                          // ret
-};
+inline constexpr std::size_t kSecNoChangeMaxSpan = 24u;
+inline constexpr std::size_t kSledTailLen = 17u;
 
 struct DiscoveredCrcPoly {
     std::uint32_t poly = 0;
@@ -102,11 +74,15 @@ struct ScanReport {
     std::uint32_t tls_callbacks_rva = 0;
     std::uint32_t tls_callback0_rva = 0;
 
-    // 1. SEC_NO_CHANGE selector (K3)
+    // 1. SEC_NO_CHANGE selector (K3) — anchored at the `je/jne/jmp/nop2` branch byte,
+    //    capturing exact stock and patched bytes dynamically (order- & register-agnostic).
     bool has_sec_no_change = false;
     bool sec_no_change_already_patched = false;
     std::uint32_t sec_no_change_rva = 0;
     std::uint64_t sec_no_change_file_off = 0;
+    std::uint8_t sec_no_change_len = 0;
+    std::array<std::uint8_t, kSecNoChangeMaxSpan> sec_no_change_stock{};
+    std::array<std::uint8_t, kSecNoChangeMaxSpan> sec_no_change_patch{};
 
     // 2. Parent CreateProcessW indirect callsite
     bool has_cp_callsite = false;
@@ -122,6 +98,7 @@ struct ScanReport {
     std::uint32_t dispatch_entry_rva = 0;  // E9 rel32 -> hook_b_rva
     std::uint32_t hook_b_rva = 0;          // target in stub section
     std::uint32_t hook_b_cont_rva = 0;     // post-stub continuation back in code section
+    std::array<std::uint8_t, kSledTailLen> hook_a_stock{};
     std::array<std::uint8_t, 9> hook_b_stock{};
 
     // 4. 32x3 sled byte-validator cluster

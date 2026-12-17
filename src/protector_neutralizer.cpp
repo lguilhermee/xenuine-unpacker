@@ -263,7 +263,7 @@ bool install_protector_neutralizer(HANDLE hChild, std::uintptr_t child_base, DWO
     const std::uintptr_t hook_a_va = child_base + out->hook_a_rva;
     const std::uintptr_t hook_b_va = child_base + out->hook_b_rva;
     const std::uintptr_t disp_cont_va = child_base + out->hook_b_cont_rva;
-    const std::uintptr_t dispatch_entry_va = hook_a_va + sizeof(kSledTailStock);
+    const std::uintptr_t dispatch_entry_va = hook_a_va + kSledTailLen;
 
     // Resolve child ntdll!LdrLoadDll from the child's own ntdll export table.
     const std::uintptr_t ntdll_base =
@@ -351,15 +351,15 @@ bool install_protector_neutralizer(HANDLE hChild, std::uintptr_t child_base, DWO
 
     // --- K2 Hook A: patch 17-byte sled tail -> E9 shot+0x000 + NOP padding
     {
-        std::uint8_t patch[17];
+        std::uint8_t patch[kSledTailLen];
         std::memset(patch, 0x90, sizeof(patch));
         const auto rel = static_cast<std::int32_t>(
             static_cast<std::int64_t>(out->shot_page + kShotHookAOff) -
             static_cast<std::int64_t>(hook_a_va + 5));
         patch[0] = 0xE9;
         std::memcpy(patch + 1, &rel, sizeof(rel));
-        if (!patch_site(hChild, out, hook_a_va, kSledTailStock, patch, sizeof(patch), true,
-                        "K2-A")) {
+        if (!patch_site(hChild, out, hook_a_va, scan.hook_a_stock.data(), patch, sizeof(patch),
+                        true, "K2-A")) {
             rollback_neutralizer(hChild, out);
             return false;
         }
@@ -384,8 +384,9 @@ bool install_protector_neutralizer(HANDLE hChild, std::uintptr_t child_base, DWO
     // --- K3 SEC_NO_CHANGE selector: NOP `je` and clean attribute immediates.
     {
         const std::uintptr_t sel_va = child_base + out->sec_no_change_rva;
-        if (!patch_site(hChild, out, sel_va, kSecNoChangeStock, kSecNoChangePatched,
-                        sizeof(kSecNoChangePatched), true, "K3")) {
+        if (scan.sec_no_change_len == 0 || scan.sec_no_change_len > kPatchRecordMaxLen ||
+            !patch_site(hChild, out, sel_va, scan.sec_no_change_stock.data(),
+                        scan.sec_no_change_patch.data(), scan.sec_no_change_len, true, "K3")) {
             rollback_neutralizer(hChild, out);
             return false;
         }

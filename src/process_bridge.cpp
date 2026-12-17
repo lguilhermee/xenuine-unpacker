@@ -295,9 +295,9 @@ bool launch_neutralized(const LaunchOptions& opts, const ScanReport& scan,
     }
 
     // Pre-patch the parent's SEC_NO_CHANGE selector (for any parent-side remaps).
-    if (scan.has_sec_no_change) {
-        wr_exec(pi.hProcess, parent_base + scan.sec_no_change_rva, kSecNoChangePatched,
-                sizeof(kSecNoChangePatched));
+    if (scan.has_sec_no_change && scan.sec_no_change_len > 0) {
+        wr_exec(pi.hProcess, parent_base + scan.sec_no_change_rva,
+                scan.sec_no_change_patch.data(), scan.sec_no_change_len);
     }
 
     ParentHook phook{};

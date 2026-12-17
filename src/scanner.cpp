@@ -17,7 +17,12 @@ bool is_xenuine_exec_section(const SectionInfo& s) {
     return s.raw_size > 0;
 }
 
-// Decodes a byte-pattern with optional wildcards (`-1` matches any byte).
+// Special pattern token: matches any RSP-based SIB byte (`0x24`/`0x64`/`0xA4`/`0xE4`,
+// i.e. `(b & 0x3F) == 0x24`, where Xenuine randomizes dead scale bits `[7:6]`).
+constexpr int kAny = -1;
+constexpr int kSibRsp = -2;
+
+// Decodes a byte-pattern with optional wildcards (`kAny` or `kSibRsp`).
 struct MaskedPattern {
     const char* name;
     IntegrityPatchKind kind;
@@ -25,8 +30,14 @@ struct MaskedPattern {
     std::uint8_t branch_offset;
     bool patch_all_matches;
     bool is_boot_crc;
-    std::vector<int> bytes;  // 0..255 exact byte, -1 wildcard
+    std::vector<int> bytes;  // 0..255 exact byte, kAny (-1) wildcard, kSibRsp (-2) RSP SIB
 };
+
+bool byte_matches_token(std::uint8_t b, int tok) {
+    if (tok == kAny) return true;
+    if (tok == kSibRsp) return (b & 0x3Fu) == 0x24u;
+    return b == static_cast<std::uint8_t>(tok);
+}
 
 std::vector<std::size_t> search_masked(const std::uint8_t* data, std::size_t len,
                                        const std::vector<int>& pat) {
@@ -44,7 +55,7 @@ std::vector<std::size_t> search_masked(const std::uint8_t* data, std::size_t len
         if (data[i + anchor] != anchor_byte) continue;
         bool ok = true;
         for (std::size_t k = 0; k < plen; ++k) {
-            if (pat[k] >= 0 && data[i + k] != static_cast<std::uint8_t>(pat[k])) {
+            if (!byte_matches_token(data[i + k], pat[k])) {
                 ok = false;
                 break;
             }
@@ -52,6 +63,44 @@ std::vector<std::size_t> search_masked(const std::uint8_t* data, std::size_t len
         if (ok) hits.push_back(i);
     }
     return hits;
+}
+
+// Matches a 32-bit `mov reg32, imm32` (`B8..BF <imm32>` or `41 B8..BF <imm32>`)
+// whose immediate starts at `imm_off`. Returns the instruction start offset in `*out_start`
+// if matched.
+bool match_mov_reg32_imm32(const std::uint8_t* data, std::size_t imm_off,
+                           std::size_t* out_start) {
+    if (imm_off < 1u) return false;
+    const std::uint8_t op = data[imm_off - 1u];
+    if (op < 0xB8u || op > 0xBFu) return false;
+    if (imm_off >= 2u && data[imm_off - 2u] == 0x41u) {
+        *out_start = imm_off - 2u;
+    } else {
+        *out_start = imm_off - 1u;
+    }
+    return true;
+}
+
+// Matches the 17-byte sled tail trampoline while tolerating randomized dead scale bits
+// on the two RSP-based SIB bytes (`lea rsp, [rsp-8]` at [3] and `mov [rsp], rax` at [8]).
+bool match_sled_tail(const std::uint8_t* p) {
+    return p[0] == 0x48u && p[1] == 0x8Du && p[2] == 0x64u && (p[3] & 0x3Fu) == 0x24u &&
+           p[4] == 0xF8u &&
+           p[5] == 0x48u && p[6] == 0x89u && p[7] == 0x04u && (p[8] & 0x3Fu) == 0x24u &&
+           p[9] == 0x48u && p[10] == 0x8Bu && p[11] == 0x41u && p[12] == 0x08u &&
+           p[13] == 0x48u && p[14] == 0x8Bu && p[15] == 0x09u &&
+           p[16] == 0xC3u;
+}
+
+bool contains_bytes(const std::uint8_t* data, std::size_t start, std::size_t end,
+                    const std::uint8_t* needle, std::size_t nlen) {
+    if (nlen == 0 || end < start || (end - start) < nlen) return false;
+    for (std::size_t i = start; i + nlen <= end; ++i) {
+        if (data[i] == needle[0] && std::memcmp(data + i, needle, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void build_integrity_patch(IntegrityPatchKind kind, std::uint8_t len,
@@ -144,37 +193,87 @@ void decrypt_xenuine_stream(const std::uint8_t* src, std::uint8_t* dst,
 void scan_protector_code(const std::uint8_t* data, std::size_t len,
                          std::uint32_t sec_va, std::uint64_t sec_raw_off,
                          ScanReport& rep) {
-    // 1. SEC_NO_CHANGE selector (K3).
+    // 1. SEC_NO_CHANGE selector (K3) — order- & register-agnostic scan:
+    //    `jcc/jmp/nop2` immediately before `mov reg32, 0x04400000|0x04000000`, followed
+    //    within +4..+18 bytes by `mov reg32, 0x08400000|0x08000000` and within +4..+12
+    //    bytes by `cmove/cmovne` (`0F 44` or `0F 45`).
     if (!rep.has_sec_no_change) {
-        for (std::size_t i = 0; i + sizeof(kSecNoChangeStock) <= len; ++i) {
-            if (data[i] != 0x45u || data[i + 1] != 0x84u || data[i + 2] != 0xC9u) continue;
-            if (std::memcmp(data + i, kSecNoChangeStock, sizeof(kSecNoChangeStock)) == 0) {
+        for (std::size_t i = 4u; i + 4u <= len; ++i) {
+            if (data[i] != 0x00u || data[i + 1] != 0x00u ||
+                (data[i + 2] != 0x40u && data[i + 2] != 0x00u) || data[i + 3] != 0x04u) {
+                continue;
+            }
+            std::size_t mov1_start = 0;
+            if (!match_mov_reg32_imm32(data, i, &mov1_start) || mov1_start < 2u) continue;
+
+            const std::size_t jcc_off = mov1_start - 2u;
+            const std::uint8_t j0 = data[jcc_off];
+            const std::uint8_t j1 = data[jcc_off + 1u];
+            const bool is_branch =
+                (j0 == 0x74u || j0 == 0x75u || j0 == 0xEBu) && (j1 >= 0x0Bu && j1 <= 0x20u);
+            const bool is_nop2 = (j0 == 0x90u && j1 == 0x90u);
+            if (!is_branch && !is_nop2) continue;
+
+            const std::size_t imm2_lo = i + 4u;
+            const std::size_t imm2_hi = std::min(len, i + 19u);
+            bool found_pair = false;
+            for (std::size_t j = imm2_lo; j + 4u <= imm2_hi; ++j) {
+                if (data[j] != 0x00u || data[j + 1] != 0x00u ||
+                    (data[j + 2] != 0x40u && data[j + 2] != 0x00u) || data[j + 3] != 0x08u) {
+                    continue;
+                }
+                std::size_t mov2_start = 0;
+                if (!match_mov_reg32_imm32(data, j, &mov2_start) || mov2_start < i + 4u) continue;
+
+                const std::size_t cmov_lo = j + 4u;
+                const std::size_t cmov_hi = std::min(len, j + 13u);
+                bool has_cmov = false;
+                for (std::size_t k = cmov_lo; k + 2u <= cmov_hi; ++k) {
+                    if (data[k] == 0x0Fu && (data[k + 1] == 0x44u || data[k + 1] == 0x45u)) {
+                        has_cmov = true;
+                        break;
+                    }
+                }
+                if (!has_cmov) continue;
+
+                const std::size_t span_len = (j + 4u) - jcc_off;
+                if (span_len > kSecNoChangeMaxSpan) continue;
+
                 rep.has_sec_no_change = true;
-                rep.sec_no_change_already_patched = false;
-                rep.sec_no_change_rva = sec_va + static_cast<std::uint32_t>(i);
-                rep.sec_no_change_file_off = sec_raw_off + i;
+                rep.sec_no_change_rva = sec_va + static_cast<std::uint32_t>(jcc_off);
+                rep.sec_no_change_file_off = sec_raw_off + jcc_off;
+                rep.sec_no_change_len = static_cast<std::uint8_t>(span_len);
+                std::memcpy(rep.sec_no_change_stock.data(), data + jcc_off, span_len);
+                std::memcpy(rep.sec_no_change_patch.data(), data + jcc_off, span_len);
+                rep.sec_no_change_patch[0] = 0x90u;
+                rep.sec_no_change_patch[1] = 0x90u;
+                rep.sec_no_change_patch[(i + 2u) - jcc_off] &= static_cast<std::uint8_t>(~0x40u);
+                rep.sec_no_change_patch[(j + 2u) - jcc_off] &= static_cast<std::uint8_t>(~0x40u);
+                rep.sec_no_change_already_patched =
+                    (is_nop2 || j0 == 0xEBu) &&
+                    ((data[i + 2u] & 0x40u) == 0u) &&
+                    ((data[j + 2u] & 0x40u) == 0u);
+                found_pair = true;
                 break;
             }
-            if (std::memcmp(data + i, kSecNoChangePatched, sizeof(kSecNoChangePatched)) == 0) {
-                rep.has_sec_no_change = true;
-                rep.sec_no_change_already_patched = true;
-                rep.sec_no_change_rva = sec_va + static_cast<std::uint32_t>(i);
-                rep.sec_no_change_file_off = sec_raw_off + i;
-                break;
-            }
+            if (found_pair) break;
         }
     }
 
     // 2. Parent CreateProcessW indirect callsite:
-    //    44 89 8D <d0> 45 33 C9 44 89 95 <d1> 89 44 E4 20 FF 95 <d2>
+    //    Primary: `44 89 8D <d0> 45 33 C9 44 89 95 <d1> 89 44 <sib_rsp> 20 FF 95 <d2>`
     //    with invariant frame offsets d0 == d2 and d1 == d0 + 4.
+    //    Secondary fallback (register/order-agnostic): `FF 95 <d>` (`call [rbp+d]`) preceded
+    //    within 110 bytes by both `<d>` and `<d+4>`, 32-bit stores to `[rsp+0x20]` & `[rsp+0x28]`,
+    //    64-bit stores to `[rsp+0x40]` & `[rsp+0x48]`, and NO store to `[rsp+0x50]`.
     if (!rep.has_cp_callsite) {
         for (std::size_t i = 0; i + 27u <= len; ++i) {
             if (data[i] != 0x44u || data[i + 1] != 0x89u || data[i + 2] != 0x8Du) continue;
             if (data[i + 7] != 0x45u || data[i + 8] != 0x33u || data[i + 9] != 0xC9u ||
                 data[i + 10] != 0x44u || data[i + 11] != 0x89u || data[i + 12] != 0x95u ||
-                data[i + 17] != 0x89u || data[i + 18] != 0x44u || data[i + 19] != 0xE4u ||
-                data[i + 20] != 0x20u || data[i + 21] != 0xFFu || data[i + 22] != 0x95u) {
+                data[i + 17] != 0x89u || data[i + 18] != 0x44u ||
+                (data[i + 19] & 0x3Fu) != 0x24u || data[i + 20] != 0x20u ||
+                data[i + 21] != 0xFFu || data[i + 22] != 0x95u) {
                 continue;
             }
             std::int32_t d0 = 0, d1 = 0, d2 = 0;
@@ -185,6 +284,46 @@ void scan_protector_code(const std::uint8_t* data, std::size_t len,
                 rep.has_cp_callsite = true;
                 rep.cp_callsite_rva = sec_va + static_cast<std::uint32_t>(i + 21u);
                 rep.cp_rbp_disp = d2;
+                break;
+            }
+        }
+    }
+    if (!rep.has_cp_callsite) {
+        for (std::size_t i = 110u; i + 6u <= len; ++i) {
+            if (data[i] != 0xFFu || data[i + 1] != 0x95u) continue;
+            std::int32_t d = 0;
+            std::memcpy(&d, data + i + 2, sizeof(d));
+            if (d <= 0 || d > 0x10000) continue;
+            const std::int32_t d_hi = d + 4;
+            std::uint8_t d_bytes[4]{}, dhi_bytes[4]{};
+            std::memcpy(d_bytes, &d, 4);
+            std::memcpy(dhi_bytes, &d_hi, 4);
+
+            const std::size_t win_lo = i - 110u;
+            if (!contains_bytes(data, win_lo, i, d_bytes, 4u) ||
+                !contains_bytes(data, win_lo, i, dhi_bytes, 4u)) {
+                continue;
+            }
+            bool st32_20 = false, st32_28 = false;
+            bool st64_40 = false, st64_48 = false, st_50 = false;
+            for (std::size_t k = win_lo; k + 4u <= i; ++k) {
+                if (data[k] != 0x89u) continue;
+                if ((data[k + 1] & 0xC7u) != 0x44u || (data[k + 2] & 0x3Fu) != 0x24u) continue;
+                const std::uint8_t disp8 = data[k + 3];
+                const bool has_rex_w = (k > win_lo) && ((data[k - 1] & 0xF8u) == 0x48u);
+                if (!has_rex_w) {
+                    if (disp8 == 0x20u) st32_20 = true;
+                    if (disp8 == 0x28u) st32_28 = true;
+                } else {
+                    if (disp8 == 0x40u) st64_40 = true;
+                    if (disp8 == 0x48u) st64_48 = true;
+                }
+                if (disp8 == 0x50u) st_50 = true;
+            }
+            if (st32_20 && st32_28 && st64_40 && st64_48 && !st_50) {
+                rep.has_cp_callsite = true;
+                rep.cp_callsite_rva = sec_va + static_cast<std::uint32_t>(i);
+                rep.cp_rbp_disp = d;
                 break;
             }
         }
@@ -228,14 +367,14 @@ void scan_protector_code(const std::uint8_t* data, std::size_t len,
                 // Locate Hook A (17-byte sled tail immediately followed by E9 rel32).
                 const std::size_t win_end = std::min(len, i + 0x200u);
                 for (std::size_t t = i + sled_pat.size();
-                     t + sizeof(kSledTailStock) + 5u <= win_end; ++t) {
-                    if (std::memcmp(data + t, kSledTailStock, sizeof(kSledTailStock)) == 0 &&
-                        data[t + sizeof(kSledTailStock)] == 0xE9u) {
+                     t + kSledTailLen + 5u <= win_end; ++t) {
+                    if (match_sled_tail(data + t) && data[t + kSledTailLen] == 0xE9u) {
                         rep.hook_a_rva = sec_va + static_cast<std::uint32_t>(t);
+                        std::memcpy(rep.hook_a_stock.data(), data + t, kSledTailLen);
                         rep.dispatch_entry_rva =
-                            rep.hook_a_rva + static_cast<std::uint32_t>(sizeof(kSledTailStock));
+                            rep.hook_a_rva + static_cast<std::uint32_t>(kSledTailLen);
                         std::int32_t rel = 0;
-                        std::memcpy(&rel, data + t + sizeof(kSledTailStock) + 1u, sizeof(rel));
+                        std::memcpy(&rel, data + t + kSledTailLen + 1u, sizeof(rel));
                         rep.hook_b_rva = static_cast<std::uint32_t>(
                             static_cast<std::int64_t>(rep.dispatch_entry_rva + 5u) + rel);
                         break;
@@ -386,15 +525,16 @@ void scan_protector_code(const std::uint8_t* data, std::size_t len,
     }
 
     // 7. K9a ntdll-hook verifier early-exit branch:
-    //    `mov rcx, [rax+0xF0]` followed within 70 bytes by `test r8b, r8b` + `je <rel32>`
+    //    `mov rcx, [rax+0xF0]` followed within 96 bytes by `test r8b, r8b` + `je <rel32>`
     //    with a large forward skip (0x1000..0x8000) over the 8-shard verifier body.
     if (!rep.has_verifier_a) {
         const std::uint8_t kLoadF0[7] = {0x48, 0x8B, 0x88, 0xF0, 0x00, 0x00, 0x00};
-        for (std::size_t i = 0; i + 72u <= len; ++i) {
+        for (std::size_t i = 0; i + 104u <= len; ++i) {
             if (data[i] != 0x48u || std::memcmp(data + i, kLoadF0, sizeof(kLoadF0)) != 0) continue;
-            for (std::size_t p = i + 7u; p + 16u <= i + 70u; ++p) {
+            for (std::size_t p = i + 7u; p + 9u <= i + 96u; ++p) {
                 if (data[p] == 0x45u && data[p + 1] == 0x84u && data[p + 2] == 0xC0u) {
-                    for (std::size_t q = p + 3u; q + 6u <= p + 16u; ++q) {
+                    const std::size_t q_end = std::min(len, p + 16u);
+                    for (std::size_t q = p + 3u; q + 6u <= q_end; ++q) {
                         if (data[q] == 0x0Fu && data[q + 1] == 0x84u) {
                             std::int32_t rel = 0;
                             std::memcpy(&rel, data + q + 2u, sizeof(rel));
@@ -527,31 +667,59 @@ void scan_protector_code(const std::uint8_t* data, std::size_t len,
     }
 
     // 9. K10 DLL MEM_IMAGE -> MEM_MAPPED remapper commit short-circuit:
-    //    Entry saves r14=rcx, rbx=r9, r15/rsi/rdi/r12 and executes `movzx eax, byte [rcx+disp32]`.
-    //    Cleanup tail restores r15/rsi/rdi/r12 from [rsp+disp32] followed by `jz +8; mov rcx, r14; jmp`.
+    //    Entry saves r14=rcx (`4C 8B F1`), rbx=r9 (`49 8B D9`), and [rax-0x40]=r15
+    //    (`4C 89 78 C0`) in any scheduler order within 32 bytes before
+    //    `movzx eax, byte [rcx+disp32]` (`0F B6 81 ?? ?? 00 00`).
+    //    Cleanup tail restores r15 (`4C 8B BC <sib_rsp>`) within 36 bytes before
+    //    `jz +8; mov rcx, r14; jmp`.
     if (!rep.has_dll_remap_skip) {
-        const std::uint8_t kRemapEntry[30] = {
-            0x4C, 0x8B, 0xF1, 0x49, 0x8B, 0xD9, 0x48, 0x89, 0x70, 0xE0,
-            0x48, 0x89, 0x78, 0xD8, 0x49, 0x8B, 0xF8, 0x33, 0xF6, 0x4C,
-            0x89, 0x60, 0xD0, 0x4C, 0x89, 0x78, 0xC0, 0x0F, 0xB6, 0x81,
-        };
+        const std::uint8_t kMovR14Rcx[3] = {0x4C, 0x8B, 0xF1};
+        const std::uint8_t kMovRbxR9[3] = {0x49, 0x8B, 0xD9};
+        const std::uint8_t kSaveR15[4] = {0x4C, 0x89, 0x78, 0xC0};
         const std::uint8_t kRemapTailAnchor[6] = {0x74, 0x08, 0x49, 0x8B, 0xCE, 0xE9};
-        for (std::size_t i = 0; i + sizeof(kRemapEntry) + 4u <= len; ++i) {
-            if (data[i] != 0x4Cu || std::memcmp(data + i, kRemapEntry, sizeof(kRemapEntry)) != 0) {
+        for (std::size_t i = 32u; i + 7u <= len; ++i) {
+            if (data[i] != 0x0Fu || data[i + 1] != 0xB6u || data[i + 2] != 0x81u ||
+                data[i + 5] != 0x00u || data[i + 6] != 0x00u) {
                 continue;
             }
-            const std::size_t site_off = i + 27u;  // `0F B6 81 <disp32>` (7 bytes)
+            const std::size_t pre = i - 32u;
+            if (!contains_bytes(data, pre, i, kMovR14Rcx, sizeof(kMovR14Rcx)) ||
+                !contains_bytes(data, pre, i, kMovRbxR9, sizeof(kMovRbxR9)) ||
+                !contains_bytes(data, pre, i, kSaveR15, sizeof(kSaveR15))) {
+                continue;
+            }
+            const std::size_t site_off = i;  // `0F B6 81 <disp32>` (7 bytes)
             const std::size_t tail_end = std::min(len - sizeof(kRemapTailAnchor), site_off + 0x3000u);
             for (std::size_t t = site_off + 0x200u; t < tail_end; ++t) {
                 if (std::memcmp(data + t, kRemapTailAnchor, sizeof(kRemapTailAnchor)) != 0) continue;
-                // Find `mov r15, [rsp+disp32]` (`4C 8B BC 24`) within 36 bytes before `jz +8`.
+                // Find `mov r15, [rsp+disp32]` (`4C 8B BC <sib_rsp>`, 8 bytes) within 36 bytes
+                // before `jz +8`. If the compiler scheduled `test r12b, r12b` (`45 84 E4`) after
+                // `mov r15`, advance the jump target past it (`test_off + 3`) so `or al, 1`'s
+                // ZF=0 reaches `jz +8` unclobbered (`r15` is untouched before `site_off`).
                 const std::size_t pre_lo = (t >= 36u) ? (t - 36u) : 0u;
-                for (std::size_t p = pre_lo; p + 4u <= t; ++p) {
+                for (std::size_t p = pre_lo; p + 8u <= t; ++p) {
                     if (data[p] == 0x4Cu && data[p + 1] == 0x8Bu &&
-                        data[p + 2] == 0xBCu && data[p + 3] == 0x24u) {
+                        data[p + 2] == 0xBCu && (data[p + 3] & 0x3Fu) == 0x24u) {
+                        std::size_t target_off = p;
+                        for (std::size_t q = p + 8u; q + 3u <= t; ++q) {
+                            if (data[q] == 0x45u && data[q + 1] == 0x84u && data[q + 2] == 0xE4u) {
+                                target_off = q + 3u;
+                            }
+                        }
+                        // Sanity check: ensure no remaining `test r8, r8` (`[40..4F] 84 <modrm>`)
+                        // sits between `target_off` and `t` (`74 08`) where it could clobber ZF.
+                        bool has_zf_clobber = false;
+                        for (std::size_t q = target_off; q + 2u <= t; ++q) {
+                            if (data[q] == 0x84u && (data[q + 1] & 0xC0u) == 0xC0u) {
+                                has_zf_clobber = true;
+                                break;
+                            }
+                        }
+                        if (has_zf_clobber || target_off >= t) continue;
+
                         rep.has_dll_remap_skip = true;
                         rep.dll_remap_skip_rva = sec_va + static_cast<std::uint32_t>(site_off);
-                        rep.dll_remap_tail_rva = sec_va + static_cast<std::uint32_t>(p);
+                        rep.dll_remap_tail_rva = sec_va + static_cast<std::uint32_t>(target_off);
                         std::memcpy(rep.dll_remap_skip_stock.data(), data + site_off, 7u);
                         // Patch: `or al, 1` (sets ZF=0 so NtClose runs) + `jmp tail`
                         const std::int32_t rel = static_cast<std::int32_t>(
@@ -574,69 +742,71 @@ void scan_protector_code(const std::uint8_t* data, std::size_t len,
     const std::vector<MaskedPattern> kIntegritySpecs = {
         {"boot_crc_compare", IntegrityPatchKind::AlwaysPassRel32, 6, 12, false, true,
          {0x32, 0x72, 0x81, 0xF1, 0x8D, 0x0B, 0xEF, 0xF6, 0xF7, 0xD1,
-          0x3B, 0xD1, 0x0F, 0x84, -1, -1, -1, -1}},
+          0x3B, 0xD1, 0x0F, 0x84, kAny, kAny, kAny, kAny}},
+
+        // Handles both `xor ecx, imm; not edx; cmp edx, ecx` and `not edx; xor ecx, imm; cmp edx, ecx`.
+        {"periodic_page_compare", IntegrityPatchKind::AlwaysPassRel32, 6, 8, false, false,
+         {0x81, 0xF1, 0xCB, 0xD3, 0xA0, 0x89, 0x3B, 0xD1, 0x0F, 0x84, kAny, kAny, kAny, kAny}},
 
         {"periodic_page_compare", IntegrityPatchKind::AlwaysPassRel32, 6, 10, false, false,
          {0x81, 0xF1, 0xCB, 0xD3, 0xA0, 0x89, 0xF7, 0xD2,
-          0x3B, 0xD1, 0x0F, 0x84, -1, -1, -1, -1}},
+          0x3B, 0xD1, 0x0F, 0x84, kAny, kAny, kAny, kAny}},
 
         {"periodic_page_crosscheck", IntegrityPatchKind::AlwaysPassRel32, 6, 12, false, false,
          {0x81, 0xF1, 0x92, 0xA3, 0x43, 0x89, 0x41, 0xF7, 0xD1, 0x45,
-          0x3B, 0xD1, 0x0F, 0x84, -1, -1, -1, -1}},
+          0x3B, 0xD1, 0x0F, 0x84, kAny, kAny, kAny, kAny}},
 
         {"periodic_rehash_gate_a", IntegrityPatchKind::AlwaysPassRel32, 6, 10, false, false,
          {0x81, 0xF1, 0xC2, 0x60, 0x63, 0x89, 0xF7, 0xD1, 0x85, 0xC9,
-          0x0F, 0x89, -1, -1, -1, -1, 0x44, 0x8B, 0xC9, 0x4C}},
+          0x0F, 0x89, kAny, kAny, kAny, kAny, 0x44, 0x8B, 0xC9, 0x4C}},
 
         {"periodic_rehash_gate_b", IntegrityPatchKind::AlwaysPassRel32, 6, 10, false, false,
          {0x81, 0xF1, 0xC2, 0x60, 0x63, 0x89, 0xF7, 0xD1, 0x85, 0xC9,
-          0x0F, 0x89, 0x09, 0x01, 0x00, 0x00, 0x4C, 0x63, 0xC1, 0x44}},
+          0x0F, 0x89, 0x09, 0x01, 0x00, 0x00, 0x4C, 0x63, 0xC1}},
 
         {"helper_crc_compare", IntegrityPatchKind::AlwaysPassRel32, 6, 10, true, false,
          {0x81, 0xF1, 0xE3, 0xAB, 0xBF, 0x89, 0xF7, 0xD1,
           0x3B, 0xD1, 0x0F, 0x84, 0xE7, 0x00, 0x00, 0x00}},
 
+        {"helper_crc_compare", IntegrityPatchKind::AlwaysPassRel32, 6, 12, true, false,
+         {0x81, 0xF1, 0xE3, 0xAB, 0xBF, 0x89, 0xF7, 0xD1, 0xF7, 0xD2,
+          0x3B, 0xD1, 0x0F, 0x84, 0xE7, 0x00, 0x00, 0x00}},
+
         {"helper_crc_status_gate", IntegrityPatchKind::NeverTakeNop, 6, 12, false, false,
          {0xF2, 0xB3, 0xF6, 0xF7, 0xD0, 0x85, 0xC0, 0x0F, 0x11, 0x44,
-          0x24, 0x58, 0x0F, 0x88, -1, -1, -1, -1}},
+          kSibRsp, 0x58, 0x0F, 0x88, kAny, kAny, kAny, kAny}},
 
         {"helper_crc_cow_verdict", IntegrityPatchKind::NeverTakeNop, 6, 12, false, false,
          {0x36, 0x45, 0x89, 0x97, 0x2C, 0x12, 0x34, 0xDB, 0xF6, 0xD0,
-          0x84, 0xC0, 0x0F, 0x85, -1, -1, -1, -1}},
+          0x84, 0xC0, 0x0F, 0x85, kAny, kAny, kAny, kAny}},
 
         {"wslock_status_gate", IntegrityPatchKind::AlwaysPassRel32, 6, 12, false, false,
-         {0xF2, 0xB3, 0xF6, 0xF7, 0xD1, 0x0F, 0x11, 0x44, 0x64, 0x20,
-          0x85, 0xC9, 0x0F, 0x89, -1, -1, -1, -1}},
+         {0xF2, 0xB3, 0xF6, 0xF7, 0xD1, 0x0F, 0x11, 0x44, kSibRsp, 0x20,
+          0x85, 0xC9, 0x0F, 0x89, kAny, kAny, kAny, kAny}},
 
-        {"wslock_bit22_assert", IntegrityPatchKind::AlwaysPassRel8, 2, 16, false, false,
-         {0x48, 0xC1, 0xE8, 0x16, 0x24, 0x01, 0x34, 0xA8, 0xF6, 0xD0,
-          0x34, 0xA8, 0xF6, 0xD0, 0x84, 0xC0, 0x75, -1}},
+        {"wslock_bit22_assert", IntegrityPatchKind::AlwaysPassRel8, 2, 12, false, false,
+         {0x24, 0x01, 0x34, 0xA8, 0xF6, 0xD0,
+          0x34, 0xA8, 0xF6, 0xD0, 0x84, 0xC0, 0x75, kAny}},
 
         {"helper_crc_f05", IntegrityPatchKind::AlwaysPassRel32, 6, 10, false, false,
          {0x81, 0xF1, 0xB5, 0x9E, 0x4C, 0x89, 0xF7, 0xD1,
           0x3B, 0xCA, 0x0F, 0x84, 0xE3, 0x00, 0x00, 0x00}},
 
         {"orchestrator_f05_gate", IntegrityPatchKind::AlwaysPassRel32, 6, 9, false, false,
-         {0x84, 0xC0, 0x48, 0x8B, 0x7C, 0x24, 0x58, 0x8B, 0xDF,
-          0x0F, 0x85, -1, -1, -1, -1}},
+         {0x84, 0xC0, 0x48, 0x8B, 0x7C, kSibRsp, 0x58, 0x8B, 0xDF,
+          0x0F, 0x85, kAny, kAny, kAny, kAny}},
 
-        {"orchestrator_f04_gate", IntegrityPatchKind::AlwaysPassRel32, 6, 10, false, false,
-         {0x48, 0x8B, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00, 0x84, 0xC0,
-          0x0F, 0x85, -1, -1, -1, -1}},
-
-        {"orchestrator_f03_gate", IntegrityPatchKind::AlwaysPassRel32, 6, 10, false, false,
-         {0x48, 0x8B, 0x84, 0xA4, 0xC0, 0x00, 0x00, 0x00, 0x84, 0xC0,
-          0x0F, 0x85, -1, -1, -1, -1}},
-
-        {"orchestrator_f06_gate", IntegrityPatchKind::AlwaysPassRel32, 6, 10, false, false,
-         {0x48, 0x8B, 0x84, 0xE4, 0xC0, 0x00, 0x00, 0x00, 0x84, 0xC0,
-          0x0F, 0x85, -1, -1, -1, -1}},
+        // Covers all 3 orchestrator F04/F03/F06 gates regardless of RSP SIB randomization.
+        {"orchestrator_f04_f03_f06_gate", IntegrityPatchKind::AlwaysPassRel32, 6, 10, true, false,
+         {0x48, 0x8B, 0x84, kSibRsp, 0xC0, 0x00, 0x00, 0x00, 0x84, 0xC0,
+          0x0F, 0x85, kAny, kAny, kAny, kAny}},
 
         {"post_remap_e00_gate", IntegrityPatchKind::AlwaysPassRel32, 6, 9, false, false,
-         {0x48, 0x81, 0x7C, 0x24, 0x08, 0xF0, 0x00, 0x00, 0x00,
-          0x0F, 0x82, -1, -1, -1, -1}},
+         {0x48, 0x81, 0x7C, kSibRsp, 0x08, 0xF0, 0x00, 0x00, 0x00,
+          0x0F, 0x82, kAny, kAny, kAny, kAny}},
     };
 
+    std::unordered_map<std::string, std::size_t> spec_counts;
     for (const auto& spec : kIntegritySpecs) {
         const auto hits = search_masked(data, len, spec.bytes);
         if (hits.empty()) continue;
@@ -644,11 +814,17 @@ void scan_protector_code(const std::uint8_t* data, std::size_t len,
         for (std::size_t k = 0; k < take; ++k) {
             const std::size_t br_off = hits[k] + spec.branch_offset;
             if (br_off + spec.patch_len > len) continue;
+            const std::uint32_t rva = sec_va + static_cast<std::uint32_t>(br_off);
+            const bool already_seen = std::any_of(
+                rep.integrity_sites.begin(), rep.integrity_sites.end(),
+                [rva](const IntegritySite& s) { return s.rva == rva; });
+            if (already_seen) continue;
             IntegritySite site{};
+            const std::size_t idx = ++spec_counts[spec.name];
             site.name = spec.patch_all_matches
-                            ? (std::string(spec.name) + "#" + std::to_string(k + 1u))
+                            ? (std::string(spec.name) + "#" + std::to_string(idx))
                             : std::string(spec.name);
-            site.rva = sec_va + static_cast<std::uint32_t>(br_off);
+            site.rva = rva;
             site.kind = spec.kind;
             site.patch_len = spec.patch_len;
             std::memcpy(site.stock_bytes.data(), data + br_off, spec.patch_len);
