@@ -1,5 +1,6 @@
 #include "process_bridge.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -159,18 +160,47 @@ bool nop_sled_validators(HANDLE hProc, std::uintptr_t base, const ScanReport& sc
     std::vector<std::uint8_t> buf(scan.validator_span_size);
     if (!rd(hProc, va, buf.data(), buf.size())) return false;
 
-    for (std::size_t i = 0; i + 12u <= buf.size(); ++i) {
-        if (buf[i] != 0xF7u || buf[i + 1] < 0xD0u || buf[i + 1] > 0xD7u) continue;
-        const std::uint8_t reg = buf[i + 1] & 7u;
-        if (buf[i + 2] == 0x83u && buf[i + 3] == static_cast<std::uint8_t>(0xF8u | reg) &&
-            (buf[i + 4] == 0xF0u || buf[i + 4] == 0xFAu) &&
-            buf[i + 5] == 0x0Fu && buf[i + 6] == 0x85u) {
-            std::memset(buf.data() + i + 5, 0x90, 6);
-        } else if (buf[i + 2] == 0x81u && buf[i + 3] == static_cast<std::uint8_t>(0xF8u | reg) &&
-                   buf[i + 4] == 0x3Cu && buf[i + 5] == 0xFFu && buf[i + 6] == 0xFFu &&
-                   buf[i + 7] == 0xFFu && buf[i + 8] == 0x75u) {
-            std::memset(buf.data() + i + 8, 0x90, 2);
+    for (std::size_t i = 0; i + 10u <= buf.size();) {
+        std::size_t pos = i;
+        const bool rex_not = (buf[pos] == 0x41u);
+        if (rex_not) ++pos;
+        if (pos + 2u > buf.size() || buf[pos] != 0xF7u ||
+            buf[pos + 1u] < 0xD0u || buf[pos + 1u] > 0xD7u) {
+            ++i;
+            continue;
         }
+        const std::uint8_t reg = buf[pos + 1u] & 7u;
+        std::size_t cpos = pos + 2u;
+        const bool rex_cmp = (cpos < buf.size() && buf[cpos] == 0x41u);
+        if (rex_cmp) ++cpos;
+        if (rex_cmp != rex_not || cpos + 5u > buf.size()) {
+            ++i;
+            continue;
+        }
+        if (buf[cpos] == 0x83u && buf[cpos + 1u] == static_cast<std::uint8_t>(0xF8u | reg) &&
+            (buf[cpos + 2u] == 0xF0u || buf[cpos + 2u] == 0xFAu) &&
+            cpos + 9u <= buf.size() &&
+            buf[cpos + 3u] == 0x0Fu && buf[cpos + 4u] == 0x85u) {
+            std::memset(buf.data() + cpos + 3u, 0x90, 6);
+            i = cpos + 9u;
+            continue;
+        }
+        if (buf[cpos] == 0x81u && buf[cpos + 1u] == static_cast<std::uint8_t>(0xF8u | reg) &&
+            cpos + 8u <= buf.size() &&
+            buf[cpos + 2u] == 0x3Cu && buf[cpos + 3u] == 0xFFu &&
+            buf[cpos + 4u] == 0xFFu && buf[cpos + 5u] == 0xFFu) {
+            if (buf[cpos + 6u] == 0x75u) {
+                std::memset(buf.data() + cpos + 6u, 0x90, 2);
+                i = cpos + 8u;
+                continue;
+            }
+            if (cpos + 12u <= buf.size() && buf[cpos + 6u] == 0x0Fu && buf[cpos + 7u] == 0x85u) {
+                std::memset(buf.data() + cpos + 6u, 0x90, 6);
+                i = cpos + 12u;
+                continue;
+            }
+        }
+        ++i;
     }
     return wr_exec(hProc, va, buf.data(), buf.size());
 }
@@ -224,18 +254,32 @@ bool install_parent_hook(HANDLE hProc, std::uintptr_t parent_base, const ScanRep
     }
 
     // Neutralize sled validators and redirect all 32 sled slots + entry cave to stub.
+    // Compute how many leading slots reach `entry_va` directly via signed rel8 (`-128..-1`);
+    // remaining slots hop backward by a valid stride into an earlier slot.
     nop_sled_validators(hProc, parent_base, scan);
 
-    std::uint8_t patch[32 * 3]{};
-    for (std::size_t k = 0; k < 32u; ++k) {
-        const std::uintptr_t slot_va = slot0_va + k * 3u;
-        const std::int64_t target =
-            (k < 17u) ? static_cast<std::int64_t>(entry_va)
-                      : static_cast<std::int64_t>(slot0_va + (k - 16u) * 3u);
-        const auto rel = static_cast<std::int8_t>(target - static_cast<std::int64_t>(slot_va + 2));
-        patch[k * 3u + 0u] = 0xEBu;
-        patch[k * 3u + 1u] = static_cast<std::uint8_t>(rel);
-        patch[k * 3u + 2u] = 0x90u;
+    if (slot0_va <= entry_va || (slot0_va - entry_va) > 126u) return false;
+    const std::size_t cave_dist = static_cast<std::size_t>(slot0_va - entry_va);
+    const std::size_t direct_slots =
+        std::min<std::size_t>(kSledSlotCount, (126u - cave_dist) / kSledSlotStride + 1u);
+    if (direct_slots == 0u) return false;
+
+    std::uint8_t patch[kSledSlotCount * kSledSlotStride]{};
+    for (std::size_t k = 0; k < kSledSlotCount; ++k) {
+        const std::uintptr_t slot_va = slot0_va + k * kSledSlotStride;
+        std::int64_t target = 0;
+        if (k < direct_slots) {
+            target = static_cast<std::int64_t>(entry_va);
+        } else {
+            const std::size_t hop_slots = std::min<std::size_t>(k, 42u);  // 42*3 = 126 <= 128
+            target = static_cast<std::int64_t>(slot0_va + (k - hop_slots) * kSledSlotStride);
+        }
+        const std::int64_t delta = target - static_cast<std::int64_t>(slot_va + 2);
+        if (delta < -128 || delta > 127) return false;
+        const auto rel = static_cast<std::int8_t>(delta);
+        patch[k * kSledSlotStride + 0u] = 0xEBu;
+        patch[k * kSledSlotStride + 1u] = static_cast<std::uint8_t>(rel);
+        patch[k * kSledSlotStride + 2u] = 0x90u;
     }
     const auto rel32 = static_cast<std::int32_t>(
         static_cast<std::int64_t>(out->page) - static_cast<std::int64_t>(entry_va + 5));

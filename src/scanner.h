@@ -15,7 +15,7 @@ inline constexpr std::size_t kSledSlotCount = 32u;
 inline constexpr std::size_t kSledSlotStride = 3u;
 inline constexpr std::size_t kSledDirectBackSlots = 17u;
 
-inline constexpr std::size_t kSecNoChangeMaxSpan = 24u;
+inline constexpr std::size_t kSecNoChangeMaxSpan = 28u;
 inline constexpr std::size_t kSledTailLen = 17u;
 
 struct DiscoveredCrcPoly {
@@ -74,12 +74,14 @@ struct ScanReport {
     std::uint32_t tls_callbacks_rva = 0;
     std::uint32_t tls_callback0_rva = 0;
 
-    // 1. SEC_NO_CHANGE selector (K3) — anchored at the `je/jne/jmp/nop2` branch byte,
-    //    capturing exact stock and patched bytes dynamically (order- & register-agnostic).
+    // 1. SEC_NO_CHANGE selector (K3) — anchored at the branch (2B `74/75/EB/90 90` or
+    //    6B `0F 84/85 rel32`), capturing exact stock and patched bytes dynamically
+    //    (order- & register-agnostic).
     bool has_sec_no_change = false;
     bool sec_no_change_already_patched = false;
     std::uint32_t sec_no_change_rva = 0;
     std::uint64_t sec_no_change_file_off = 0;
+    std::uint8_t sec_no_change_jcc_len = 0;  // 2 or 6 bytes
     std::uint8_t sec_no_change_len = 0;
     std::array<std::uint8_t, kSecNoChangeMaxSpan> sec_no_change_stock{};
     std::array<std::uint8_t, kSecNoChangeMaxSpan> sec_no_change_patch{};
@@ -98,6 +100,7 @@ struct ScanReport {
     std::uint32_t dispatch_entry_rva = 0;  // E9 rel32 -> hook_b_rva
     std::uint32_t hook_b_rva = 0;          // target in stub section
     std::uint32_t hook_b_cont_rva = 0;     // post-stub continuation back in code section
+    std::uint32_t hook_b_frame_size = 0;   // dynamic `sub rsp, imm32` frame size in Hook B stub
     std::array<std::uint8_t, kSledTailLen> hook_a_stock{};
     std::array<std::uint8_t, 9> hook_b_stock{};
 

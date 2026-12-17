@@ -87,6 +87,10 @@ constexpr std::uint8_t kOepTrapCode[14] = {
     0xEB, 0xFC,                                                  // jmp -4 (to pause)
 };
 
+// Offset inside `kStubCode` (Hook B @ 0x340) of the 4-byte `sub rsp, imm32` frame
+// immediate (`48 81 EC <imm32>` starts at 0x3CB, immediate sits at 0x3CE).
+constexpr std::uintptr_t kShotHookBSubRspImmOff = 0x3CEu;
+
 bool rd(HANDLE h, std::uintptr_t va, void* dst, std::size_t n) {
     SIZE_T got = 0;
     return ::ReadProcessMemory(h, reinterpret_cast<LPCVOID>(va), dst, n, &got) != FALSE &&
@@ -321,6 +325,21 @@ bool install_protector_neutralizer(HANDLE hChild, std::uintptr_t child_base, DWO
     std::vector<std::uint8_t> page(kShotPageSize, 0x00);
     std::memcpy(page.data(), kStubCode, sizeof(kStubCode));
     std::memcpy(page.data() + kShotOepTrapOff, kOepTrapCode, sizeof(kOepTrapCode));
+
+    // Dynamically patch the Hook B dispatcher stack frame size (`sub rsp, imm32`)
+    // discovered from the target's stub section instead of relying on the baked default.
+    if (scan.hook_b_frame_size != 0) {
+        if (page[kShotHookBSubRspImmOff - 3u] != 0x48u ||
+            page[kShotHookBSubRspImmOff - 2u] != 0x81u ||
+            page[kShotHookBSubRspImmOff - 1u] != 0xECu) {
+            std::fprintf(stderr, "[xkill] Shot stub sub rsp, imm32 opcode mismatch\n");
+            ::VirtualFreeEx(hChild, reinterpret_cast<LPVOID>(out->shot_page), 0, MEM_RELEASE);
+            out->shot_page = 0;
+            return false;
+        }
+        std::memcpy(page.data() + kShotHookBSubRspImmOff, &scan.hook_b_frame_size,
+                    sizeof(scan.hook_b_frame_size));
+    }
 
     auto put32 = [&](std::uintptr_t off, std::uint32_t v) {
         std::memcpy(page.data() + kShotDataOff + off, &v, sizeof(v));
